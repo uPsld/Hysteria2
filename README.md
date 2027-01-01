@@ -9,7 +9,7 @@
 
 **🐯 本项目设计初衷: 追求极致的速度和严格的隐私加密保护**
 
-💯 本项目是俺正在使用的方案,会一直维护更新
+💯 本项目是我抄别人的，自己用ai加了点功能。原作者在这（georgetime1970/Hysteria2）
 
 如果安装部署遇到问题,请加入 [![Static Badge](https://img.shields.io/badge/Telegram-blue%3Flogo%3Dtelegram?logo=telegram&color=blue)](https://t.me/Amazing_George) https://t.me/Amazing_George
 
