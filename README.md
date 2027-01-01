@@ -28,11 +28,11 @@
 
 1. 📇 本教程主要适用于客户端是 `windows` 系统的官人使用, `macOS/Linux` 系统也可以使用,俺在`Ubuntu24`的桌面版也能正常使用客户端,只是需要下载对应的客户端软件,服务端客户端的配置文件都是一样的
 
-2. 📄 脚本文件为本项目中的 [h2.sh](https://github.com/georgetime1970/h2/blob/main/h2.sh) 和 [h2_domain.sh](https://github.com/georgetime1970/h2/blob/main/h2_domain.sh) 文件,已开源,请放心食用
+2. 📄 脚本文件为本项目中的 [h2.sh](./h2.sh) 和 [h2_domain.sh](./h2_domain.sh) 文件,已开源,请放心食用
 
 3. 📦 本项目脚本文件核心是调用的 hysteria2 [官方安装脚本](https://v2.hysteria.network/zh/docs/getting-started/Installation/)
 
-4. 🛡️ 俺给小白提供了 [fail2ban.sh](https://github.com/georgetime1970/h2/blob/main/fail2ban.sh) 脚本用于保护服务器免受 SSH 暴力破解攻击,可选择性安装
+4. 🛡️ 俺给小白提供了 [fail2ban.sh](./fail2ban.sh) 脚本用于保护服务器免受 SSH 暴力破解攻击,可选择性安装
 
 5. 🧑‍💻 目前给服务端增加了更安全的 [obfs 混淆算法配置](https://v2.hysteria.network/docs/advanced/Full-Server-Config/#obfuscation)、常驻 [信息面板](#️-信息面板)(订阅链接 / 二维码 / 流量),以及本机 [流量统计 API](https://v2.hysteria.network/docs/advanced/Traffic-Stats-API/)
 
@@ -47,7 +47,7 @@
 **用域名 + Let's Encrypt 自动证书**
 
 - 需要先注册域名,并把域名解析到服务器(A 记录建议灰云,不要小橙云)
-- 使用 [Cloudflare](https://dash.cloudflare.com/) 解析时,脚本会自动申请证书并续期;其他解析商请看官方支持的 ACME DNS:👉[这里](https://v2.hysteria.network/zh/docs/advanced/ACME-DNS-Config/),再改 [h2_domain.sh](https://github.com/georgetime1970/h2/blob/main/h2_domain.sh) 第 5 步的 `acme` 部分
+- 使用 [Cloudflare](https://dash.cloudflare.com/) 解析时,脚本会自动申请证书并续期;其他解析商请看官方支持的 ACME DNS:👉[这里](https://v2.hysteria.network/zh/docs/advanced/ACME-DNS-Config/),再改 [h2_domain.sh](./h2_domain.sh) 第 5 步的 `acme` 部分
 - 证书由 Let's Encrypt 签发,电脑和手机都信任,客户端保持 `skip-cert-verify: false`,不用手动装证书
 - 对外看起来像在访问一个正常 HTTPS 网站,伪装比直连 IP 好
 
@@ -74,7 +74,7 @@
 >
 > 3️⃣ 两种模式不要同时装。审查不严时非域名也够用,脚本默认开了 obfs 混淆,对抗 DPI(深度包检测)也不错
 >
-> 4️⃣ 安装时需设置服务器 `端口`, `443`、`8443`、`4433`、`8080`、`8888` 都可以,推荐使用`443`端口
+> 4️⃣ 两种模式都支持单端口和端口跳跃。直接回车使用单端口 `443`，输入 `20000-20100` 可启用端口跳跃。
 
 ---
 
@@ -90,18 +90,33 @@
 
 ---
 
+### 安装时填写 UDP 端口或跳跃端口段
+
+两种脚本都会提示你输入端口。下面以启用跳跃为例。
+
+```text
+请输入 UDP 端口或端口跳跃范围（默认 443，端口段示例 20000-20100）: 20000-20100
+```
+
+- **启用跳跃**时，用半角短横线连接起止端口。两端都在 `1–65535` 之间，起始端口要小于结束端口。请选择一段没有其他 UDP 服务在用的端口。
+- **使用单端口**时，输入一个数字（例如 `8443`）或按回车使用 `443`。
+- 脚本会放行本机 UFW 的 UDP 端口段。**云厂商安全组也要放行整个 UDP 端口段**，例如 `20000-20100`。伪装站和面板仍分别使用 `443/tcp` 和 `18080/tcp`。
+- 安装后导入生成的订阅即可。Mihomo 客户端会从端口段内随机选一个端口连接，每 30 秒重新选择一次。只支持单端口的客户端可填起始端口（本例为 `20000`）。
+
+脚本使用 Linux 版 Hysteria 2 自 v2.8.0 起提供的[内置端口跳跃](https://v2.hysteria.network/zh/docs/advanced/Port-Hopping/)。服务端监听首端口，并用 nftables 或 iptables/ip6tables 转发其余端口的 UDP 流量。官方 systemd 服务已配置所需的 `CAP_NET_ADMIN` 权限。
+
 ### ⚡ 域名模式 一键部署
 
 ⚠️⚠️⚠️ **此模式部署前请提前将域名解析指向你的 VPS 服务器,否则会失败**
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/georgetime1970/h2/main/h2_domain.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/main/h2_domain.sh)
 ```
 
 ### ⚡ 非域名模式 一键部署
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/georgetime1970/h2/main/h2.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/main/h2.sh)
 ```
 
 ---
@@ -109,10 +124,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/georgetime1970/h2/main/h2.sh
 ### 🛡️ `fail2ban` 一键部署
 
 - 安装成功后可选择安装 `fail2ban` 保护服务器,封禁恶意 IP, 防止 SSH 端口被恶意爆破
-- 脚本来源于本项目的[fail2ban.sh](https://github.com/georgetime1970/h2/blob/main/fail2ban.sh) 文件,已开源,请放心食用
+- 脚本来源于本项目的[fail2ban.sh](./fail2ban.sh) 文件,已开源,请放心食用
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/georgetime1970/h2/main/fail2ban.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/main/fail2ban.sh)
 ```
 
 ---
@@ -122,12 +137,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/georgetime1970/h2/main/fail2
 会停止信息面板和 Hysteria,删除 `/etc/hysteria/` 等本项目写入的配置,并解锁 `resolv.conf`。
 
 - **默认保留** fail2ban、ACME 证书目录(`/var/lib/hysteria`),以及 443 等可能被其他服务使用的防火墙规则
-- 脚本会再问你要不要删 ufw 端口规则、要不要卸 fail2ban、要不要删证书(删证书后 7 天内重装可能申请失败)
+- 脚本会再问你要不要删 ufw 端口规则（包括安装时设置的 UDP 端口段）、要不要卸 fail2ban、要不要删证书(删证书后 7 天内重装可能申请失败)
+- 如果覆盖安装时更换了端口段，请确认旧端口段没有其他服务使用，再手动移除旧的 UFW 和安全组规则。卸载脚本只读取当前配置中的端口段。
 - **不会**卸载 python3
 - 云厂商安全组请到控制台自行关掉对应端口
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/georgetime1970/h2/main/uninstall.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/main/uninstall.sh)
 ```
 
 ---
@@ -165,7 +181,9 @@ sudo journalctl --no-pager -e -u h2-panel.service # 查看面板日志
 ```bash
 sudo ufw allow OpenSSH    # SSH,防止启用防火墙后失联
 sudo ufw allow 22/tcp     # 若 SSH 不在 22,改成你的端口
-sudo ufw allow 443/udp    # Hysteria 连接端口(务必开 UDP)
+# 按安装时的选择执行对应的 UDP 规则，单端口和端口段二选一
+sudo ufw allow 443/udp          # 默认单端口
+# sudo ufw allow 20000:20100/udp  # 跳跃端口段示例，ufw 用冒号分隔
 sudo ufw allow 443/tcp    # 域名模式伪装 HTTPS
 sudo ufw allow 18080/tcp  # 信息面板
 sudo ufw status           # 查看防火墙状态
@@ -253,9 +271,9 @@ curl -H "Authorization: secret" http://127.0.0.1:9999/traffic
 - 将以下内容复制保存为 `h2.yaml`,
 - 或安装完成后打开信息面板,把订阅链接填入 Clash Verge / ClashMeta,也可扫描二维码;
 - 或服务器端安装完成后,按下回车键会获得对应的完整配置,直接复制使用即可;
-- 或直接下载本项目的 [h2.yaml](https://github.com/georgetime1970/h2/blob/main/h2.yaml) 文件进行修改
+- 或直接下载本项目的 [h2.yaml](./h2.yaml) 文件进行修改
 - 将 `server` 字段改为你自己的 `服务器IP`或`域名`
-- 将 `port` 字段改为你自己的 `端口号`
+- 单端口只需修改 `port`。启用端口跳跃时，将 `port` 设为起始端口，取消下方 `ports` 和 `hop-interval` 两行的注释并填入对应范围。
 - 将 `password` 字段改为你自己的 `密码`
 - 将 `sni` 字段改为你自己的 `服务器IP`或`域名`,必须与`server` 字段一致
 - 将 `obfs-password` 字段改为你自己的 `密码`
@@ -267,7 +285,9 @@ proxies:
   - name: Hysteria2-Server
     type: hysteria2
     server: 1.1.1.1 <你的服务器ip 或 域名>
-    port: 443 <你设置的端口>
+    port: 443  # 单端口，启用跳跃时改为端口段的起始值（例如 20000）
+    # ports: "20000-20100"
+    # hop-interval: 30  # 秒
     password: your_password_here <你的密码>
     sni: 1.1.1.1 <你的服务器ip 或 域名 必须与 server字段 一致>
     # obfs 混淆算法配置,可以增加连接的隐蔽性,对抗 DPI(深度包检测)
@@ -344,7 +364,7 @@ sudo systemctl status hysteria-server.service
 ### 4.客户端连接不上服务器?
 
 1. 端口被封 / 只开了 TCP 没开 UDP: 这是针对服务器的
-   - Hysteria 使用 **UDP**。云厂商安全组(和 ufw 是两套)必须放行 **UDP 你设置的端口**(推荐 443)
+   - Hysteria 使用 **UDP**。云厂商安全组和 ufw 都要放行你设置的 **UDP 端口或完整端口段**
    - 可以尝试更换一个端口重新安装,或换一台服务器试试
    - 域名模式客户端的 `server` 和 `sni` 必须填**域名**,不要填 IP,否则证书对不上
 

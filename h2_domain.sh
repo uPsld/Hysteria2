@@ -13,8 +13,8 @@ NC='\033[0m' # No Color
 
 # 面板监听端口
 PANEL_PORT=18080
-# 面板程序与 unit 的下载地址
-PANEL_RAW="https://raw.githubusercontent.com/georgetime1970/h2/main"
+# 本项目配套脚本和面板的下载地址
+REPO_RAW="https://raw.githubusercontent.com/uPsld/Hysteria2/main"
 
 # 将 YAML 值写成双引号字符串,避免被解析成数字或布尔值
 yaml_quote() {
@@ -33,6 +33,15 @@ sanitize_domain() {
     d="${d#https://}"
     d="${d%%/*}"
     printf '%s' "$d"
+}
+
+# Mihomo 的 port 是整数，启用跳跃时另用 ports 指定完整范围。
+client_ports() {
+    echo "    port: ${PORT%-*}"
+    if [[ "$PORT" == *-* ]]; then
+        echo "    ports: \"$PORT\""
+        echo "    hop-interval: 30"
+    fi
 }
 
 # 放行本机 SSH 端口,必须在 ufw enable 之前调用
@@ -87,11 +96,11 @@ install_h2_panel() {
         echo -e "${RED}python3 或 qrencode 安装失败,跳过信息面板${NC}"
         return 1
     }
-    curl -fsSL "$PANEL_RAW/h2-panel.py" -o /usr/local/bin/h2-panel.py || {
+    curl -fsSL "$REPO_RAW/h2-panel.py" -o /usr/local/bin/h2-panel.py || {
         echo -e "${RED}下载 h2-panel.py 失败${NC}"
         return 1
     }
-    curl -fsSL "$PANEL_RAW/h2-panel.service" -o /etc/systemd/system/h2-panel.service || {
+    curl -fsSL "$REPO_RAW/h2-panel.service" -o /etc/systemd/system/h2-panel.service || {
         echo -e "${RED}下载 h2-panel.service 失败${NC}"
         return 1
     }
@@ -133,7 +142,8 @@ EOF
 
     ufw allow "$PANEL_PORT"/tcp >/dev/null
     systemctl daemon-reload
-    systemctl enable --now h2-panel.service
+    systemctl enable h2-panel.service
+    systemctl restart h2-panel.service
 
     local scheme="http"
     [ "$use_tls" = "1" ] && scheme="https"
@@ -171,17 +181,27 @@ if [ -z "$CLOUDFLAREAPI" ]; then
     exit 1
 fi
 
+# Hysteria 2 在 Linux 上可直接监听一段 UDP 端口，首端口也可供单端口客户端使用。
 while true; do
-    read -p "请输入要使用的端口号(默认 443): " PORT
+    read -r -p "请输入 UDP 端口或端口跳跃范围（默认 443，端口段示例 20000-20100）: " PORT || exit 1
     PORT=${PORT:-443}
-    if [[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ]; then
+    if [[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PORT >= 1 && 10#$PORT <= 65535 )); then
+        PORT=$((10#$PORT))
         break
     fi
-    echo -e "${RED}端口必须是 1 到 65535 的数字${NC}"
+    if [[ "$PORT" =~ ^([0-9]{1,5})-([0-9]{1,5})$ ]]; then
+        FIRST_PORT=$((10#${BASH_REMATCH[1]}))
+        LAST_PORT=$((10#${BASH_REMATCH[2]}))
+        if (( FIRST_PORT >= 1 && FIRST_PORT < LAST_PORT && LAST_PORT <= 65535 )); then
+            PORT="$FIRST_PORT-$LAST_PORT"
+            break
+        fi
+    fi
+    echo -e "${RED}端口必须在 1 到 65535 之间，起始端口须小于结束端口。示例：443 或 20000-20100${NC}"
 done
 
 while true; do
-    read -p "请输入连接密码(默认密码: 88888888): " PASSWORD
+    read -r -p "请输入连接密码(默认密码: 88888888): " PASSWORD || exit 1
     PASSWORD=${PASSWORD:-88888888}
     if [ ${#PASSWORD} -lt 4 ]; then
         echo -e "${RED}密码长度至少4个字符,请重新输入${NC}"
@@ -255,7 +275,7 @@ proxies:
   - name: $DOMAIN
     type: hysteria2
     server: $DOMAIN
-    port: $PORT
+$(client_ports)
     password: $(yaml_quote "$PASSWORD")
     sni: $DOMAIN
     obfs: salamander
@@ -293,7 +313,21 @@ echo -e "${GREEN}------ 客户端配置文件创建成功! ------${NC}"
 
 # 7. === 开放防火墙端口 ===
 ensure_ufw
-ufw allow "$PORT"
+if [[ "$PORT" == *-* ]]; then
+    # UFW 安装时通常已带上 iptables 和 ip6tables。内置跳跃也支持 nftables。
+    if ! command -v nft >/dev/null && ! (command -v iptables && command -v ip6tables) >/dev/null; then
+        if ! apt update || ! apt install -y nftables; then
+            echo -e "${RED}端口跳跃需要 nftables 或 iptables 和 ip6tables，安装失败${NC}"
+            exit 1
+        fi
+    fi
+    ufw allow "${PORT/-/:}/udp" || {
+        echo -e "${RED}无法放行 UDP 端口段 $PORT，请检查 ufw${NC}"
+        exit 1
+    }
+else
+    ufw allow "$PORT"
+fi
 ufw allow 443/tcp
 ufw allow "$PANEL_PORT"/tcp
 ufw status
@@ -302,7 +336,7 @@ echo "本机 ufw 已放行 SSH。若使用云厂商安全组,请放行 UDP $PORT
 
 # 8. === 立即启动服务,设置开机自启 ===
 echo "正在启动 Hysteria 服务..."
-systemctl start hysteria-server.service
+systemctl restart hysteria-server.service
 systemctl enable hysteria-server.service
 
 # 9. === 检查服务状态,域名模式申请证书可能较慢,最多等待约90秒 ===
@@ -331,9 +365,9 @@ fi
 # 10. === 选装 fail2ban,防止 SSH 端口被暴力破解 ===
 read -p "是否选装 fail2ban 防 SSH 爆破? 推荐新服务器安装 [Y/n]: " INSTALL_FAIL2BAN
 if [[ -z "$INSTALL_FAIL2BAN" || "$INSTALL_FAIL2BAN" =~ ^[Yy]$ ]]; then
-    bash <(curl -fsSL https://raw.githubusercontent.com/georgetime1970/h2/main/fail2ban.sh) || {
+    bash <(curl -fsSL "$REPO_RAW/fail2ban.sh") || {
         echo -e "${RED}fail2ban 安装失败,可稍后手动执行:${NC}"
-        echo "bash <(curl -fsSL https://raw.githubusercontent.com/georgetime1970/h2/main/fail2ban.sh)"
+        echo "bash <(curl -fsSL $REPO_RAW/fail2ban.sh)"
     }
 fi
 
@@ -352,15 +386,19 @@ SUB_URL=""
 install_h2_panel "$DOMAIN" 1 || true
 
 # 13. === 显示最终信息 ===
-if [ "$HY2_OK" = true ]; then
-    echo -e "${GREEN}------ Hysteria 2 安装和配置完成! ------${NC}"
+# 官方服务使用 Type=simple，首次检查时防火墙规则可能还未初始化完毕。
+if systemctl is-active --quiet hysteria-server.service; then
+    echo -e "${GREEN}Hysteria 2 安装和配置完成！${NC}"
+    if [[ "$PORT" == *-* ]]; then
+        echo "已启用端口跳跃，订阅中的客户端每 30 秒随机选择一次 UDP 端口"
+    fi
 else
-    echo -e "${RED}------ Hysteria 2 未成功运行,请先根据上方日志排查 ------${NC}"
+    echo -e "${RED}Hysteria 2 未成功运行，请执行 journalctl -u hysteria-server.service -n 20 查看日志${NC}"
 fi
 echo "--------------------------------------------"
 echo -e "📇 您的域名:  ${GREEN}$DOMAIN${NC}"
 echo -e "🌐 服务器IP:  ${GREEN}$PUBLIC_IP${NC}"
-echo -e "🚪 使用端口:  ${GREEN}$PORT${NC}"
+echo -e "🚪 UDP 端口:  ${GREEN}$PORT${NC}"
 echo -e "🔐 连接密码:  ${GREEN}$PASSWORD${NC}"
 echo -e "📄 服务端配置:  /etc/hysteria/config.yaml"
 echo -e "📄 客户端配置:  /etc/hysteria/h2.yaml"
