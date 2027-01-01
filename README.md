@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🌍 Hysteria2 极速+隐私 一键部署 🚀
+# Hysteria 2 + VLESS REALITY
 
 [![hysteria2](https://img.shields.io/badge/hysteria2-orange)](https://v2.hysteria.network/zh/)
 [![Clash Verge](https://img.shields.io/badge/Clash%20Verge-cb7fff)](https://www.clashverge.dev/)
@@ -17,7 +17,25 @@
 
 </div>
 
+## 双协议一键安装
+
+使用同一个域名部署 **HY2 端口跳跃 + VLESS REALITY / Vision**。在 HTTPS 面板查看两个节点的状态和流量，导入一条 Mihomo 订阅即可自动故障转移、按延迟选择或手动切换。
+
+先将域名解析到 VPS，Cloudflare 选择「仅 DNS」。准备好该域名的 DNS API Token，在 Debian 12 或 Ubuntu 22.04 及以上的 root 终端执行以下命令。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/feat/hy2-vless/dual.sh)
+```
+
+HY2 默认使用 UDP `20000-20100`，每 30 秒跳跃。VLESS 默认使用 TCP `443`，HTTPS 面板和订阅使用 TCP `18080`。请在安全组放行所选端口。
+
+**[双协议安装示例、面板预览、更新与卸载](docs/dual.md)**
+
+> 已安装原版时，请先检查端口冲突。双协议模式有独立的管理和卸载命令。以下内容仅适用于单独安装 HY2。
+
 ---
+
+## 仅安装 Hysteria 2
 
 本项目适合不想折腾技术只想忙里偷闲的官人，只要有台 _`垃圾 VPS`_ 服务器，就能一键安装！
 
@@ -40,7 +58,7 @@
 
 ## 💡 脚本说明
 
-💖 本项目有 **2** 种模式, `域名模式` 和 `非域名模式`,选一种安装即可。两边流量都是加密的,差别在证书、伪装和客户端要不要额外折腾。
+💖 单独安装 HY2 有 **2** 种模式, `域名模式` 和 `非域名模式`,选一种安装即可。两边流量都是加密的,差别在证书、伪装和客户端要不要额外折腾。
 
 ### 域名模式
 
@@ -110,13 +128,13 @@
 ⚠️⚠️⚠️ **此模式部署前请提前将域名解析指向你的 VPS 服务器,否则会失败**
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/main/h2_domain.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/feat/hy2-vless/h2_domain.sh)
 ```
 
 ### ⚡ 非域名模式 一键部署
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/main/h2.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/feat/hy2-vless/h2.sh)
 ```
 
 ---
@@ -127,7 +145,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/main/h2.sh)
 - 脚本来源于本项目的[fail2ban.sh](./fail2ban.sh) 文件,已开源,请放心食用
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/main/fail2ban.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/feat/hy2-vless/fail2ban.sh)
 ```
 
 ---
@@ -143,7 +161,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/main/fail2ba
 - 云厂商安全组请到控制台自行关掉对应端口
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/main/uninstall.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/feat/hy2-vless/uninstall.sh)
 ```
 
 ---

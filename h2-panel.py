@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
-# Hysteria2 常驻信息面板: UUID 订阅 + Basic 鉴权页面 + 本机流量统计
+# Hysteria 2 信息面板，可选 VLESS REALITY 双协议模式
 
 import base64
 import json
 import os
 import secrets
+import socket
 import ssl
 import subprocess
-import urllib.error
-import urllib.request
 import threading
+import urllib.request
+from html import escape as html_escape
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # 面板配置文件路径,由安装脚本写入
-ENV_PATH = "/etc/hysteria/panel.env"
+ENV_PATH = os.environ.get("PANEL_ENV", "/etc/hysteria/panel.env")
 # systemd 服务名,用于显示运行状态
 HYSTERIA_UNIT = "hysteria-server.service"
+DUAL_HY2_UNIT = "hy2-vless-hy2.service"
+XRAY_UNIT = "hy2-vless-xray.service"
+XRAY_BIN = "/usr/local/lib/hy2-vless/xray"
 # 客户端安装包缓存目录,按版本号分文件保存
 CLIENT_CACHE_DIR = "/var/lib/h2-panel/clients"
 # 访问 GitHub API 必须带 User-Agent,否则会被拒绝
@@ -43,23 +48,12 @@ def load_env(path):
     data = {}
     with open(path, encoding="utf-8") as f:
         for raw in f:
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
+            line = raw.rstrip("\r\n")
+            if line.lstrip().startswith("#") or "=" not in line:
                 continue
             key, _, value = line.partition("=")
             data[key.strip()] = value
     return data
-
-
-def html_escape(text):
-    """把用户输入转成可安全放进 HTML 的文本"""
-    return (
-        str(text)
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace('"', "&quot;")
-    )
 
 
 def bytes_to_mib(num):
@@ -72,31 +66,44 @@ def bytes_to_mib(num):
 
 def fetch_traffic(url, password):
     """从本机 Hysteria 流量 API 汇总所有用户的 tx/rx,单位字节"""
-    req = urllib.request.Request(url, headers={"Authorization": password})
     try:
+        req = urllib.request.Request(url, headers={"Authorization": password.encode("utf-8")})
         with urllib.request.urlopen(req, timeout=3) as resp:
             payload = json.loads(resp.read().decode("utf-8") or "{}")
-    except (urllib.error.URLError, ValueError, TimeoutError, json.JSONDecodeError):
-        return None, None
-    tx_total = 0
-    rx_total = 0
-    if isinstance(payload, dict):
+        tx_total = 0
+        rx_total = 0
         for item in payload.values():
-            if isinstance(item, dict):
-                tx_total += int(item.get("tx") or 0)
-                rx_total += int(item.get("rx") or 0)
-    return tx_total, rx_total
+            tx_total += int(item.get("tx") or 0)
+            rx_total += int(item.get("rx") or 0)
+        return tx_total, rx_total
+    except (OSError, HTTPException, ValueError, TypeError, AttributeError):
+        return None, None
 
 
-def hysteria_running():
-    """Hysteria 服务是否处于 active"""
+def fetch_xray_traffic():
+    """只读 VLESS 入站的累计流量。Xray 会省略值为 0 的 value 字段。"""
+    prefix = "inbound>>>vless>>>traffic>>>"
+    try:
+        output = subprocess.check_output(
+            [XRAY_BIN, "api", "statsquery", "--server=127.0.0.1:10085", "-pattern", prefix],
+            stderr=subprocess.DEVNULL, timeout=4,
+        )
+        stats = {s["name"]: int(s.get("value", 0)) for s in json.loads(output)["stat"]}
+        return stats[prefix + "uplink"], stats[prefix + "downlink"]
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
+        return None, None
+
+
+def service_running(unit):
+    """检查指定的 systemd 服务是否处于 active"""
     try:
         return subprocess.call(
-            ["systemctl", "is-active", "--quiet", HYSTERIA_UNIT],
+            ["systemctl", "is-active", "--quiet", unit],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=3,
         ) == 0
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return False
 
 
@@ -138,11 +145,11 @@ def pick_client_asset(kind):
     raise LookupError("未找到 %s 的官方安装包" % kind)
 
 
-def ensure_client_file(kind):
+def ensure_client_file(kind, cache_dir=CLIENT_CACHE_DIR):
     """懒加载: 本地没有该版本则由服务器从 GitHub 下载并缓存"""
-    os.makedirs(CLIENT_CACHE_DIR, exist_ok=True)
+    os.makedirs(cache_dir, exist_ok=True)
     tag, name, url = pick_client_asset(kind)
-    dest = os.path.join(CLIENT_CACHE_DIR, "%s-%s-%s" % (kind, tag, name))
+    dest = os.path.join(cache_dir, "%s-%s-%s" % (kind, tag, name))
     if os.path.isfile(dest) and os.path.getsize(dest) > 0:
         return dest, name
     tmp = dest + ".part"
@@ -227,18 +234,18 @@ def render_ban_block():
     ) % (html_escape(info["current"]), html_escape(info["total"]), chips)
 
 
-def make_qr_svg(url):
-    """用 qrencode 生成订阅链接的 SVG,失败返回空字符串"""
+def render_qr(url):
+    """通过标准输入传递链接，避免其他用户在进程列表中看到密钥。"""
     try:
         out = subprocess.check_output(
-            ["qrencode", "-t", "SVG", "-o", "-", url],
-            stderr=subprocess.DEVNULL,
+            ["qrencode", "-t", "SVG", "-o", "-"],
+            input=url.encode("utf-8"), stderr=subprocess.DEVNULL, timeout=3,
         )
-        text = out.decode("utf-8", errors="replace")
-        start = text.find("<svg")
-        return text[start:] if start >= 0 else ""
-    except (OSError, subprocess.CalledProcessError):
-        return ""
+    except (OSError, subprocess.SubprocessError):
+        return '<p class="foot">二维码生成失败，请复制链接。</p>'
+    return '<img class="qr" alt="扫码导入" src="data:image/svg+xml;base64,%s">' % (
+        base64.b64encode(out).decode("ascii")
+    )
 
 
 class PanelState:
@@ -248,10 +255,12 @@ class PanelState:
         self.env = env
         # 监听端口,默认 18080
         self.port = int(env.get("PANEL_PORT") or "18080")
-        # 面板登录密码,与 Hysteria 连接密码相同
+        # 双协议模式下，面板登录密码与 Hysteria 连接密码分开管理
         self.password = env.get("PANEL_PASSWORD") or ""
         # 订阅路径中的随机 token,Clash 靠它拿到 yaml
         self.token = env.get("SUB_TOKEN") or ""
+        if not self.password or not self.token:
+            raise ValueError("请设置面板密码和订阅令牌")
         # 客户端配置文件绝对路径
         self.yaml_path = env.get("H2_YAML") or "/etc/hysteria/h2.yaml"
         # 展示用的服务器地址(域名或 IP)
@@ -264,7 +273,17 @@ class PanelState:
         self.use_tls = env.get("USE_TLS") == "1"
         self.cert_file = env.get("CERT_FILE") or ""
         self.key_file = env.get("KEY_FILE") or ""
-        self.cert_mtime = 0
+        self.dual = bool(env.get("VLESS_URI"))
+        if self.dual:
+            if not self.use_tls:
+                raise ValueError("双协议面板必须启用 HTTPS")
+            for key in ("HY2_PASSWORD", "HY2_URI", "VLESS_PORT", "VLESS_SNI", "SERVER_HOST"):
+                if not env.get(key):
+                    raise ValueError("缺少双协议面板配置项 " + key)
+        self.hy2_password = env["HY2_PASSWORD"] if self.dual else self.password
+        self.hy2_unit = DUAL_HY2_UNIT if self.dual else HYSTERIA_UNIT
+        self.cache_dir = "/var/cache/hy2-vless-panel" if self.dual else CLIENT_CACHE_DIR
+        self.cert_mtime = None
         self.ssl_context = None
         # 证书热加载时避免多线程同时 load
         self.cert_lock = threading.Lock()
@@ -286,9 +305,12 @@ class PanelState:
 
     def sub_url(self):
         """Clash 订阅完整 URL"""
+        host = self.server_host
+        if ":" in host and not host.startswith("["):
+            host = "[" + host + "]"
         return "%s://%s:%s/%s/h2.yaml" % (
             self.public_scheme(),
-            self.server_host,
+            host,
             self.port,
             self.token,
         )
@@ -297,14 +319,16 @@ class PanelState:
         """证书文件更新后重新加载,ACME 续期后不必重启面板"""
         if not self.use_tls or not self.cert_file or not self.key_file:
             return
-        if not os.path.isfile(self.cert_file) or not os.path.isfile(self.key_file):
-            return
-        mtime = max(os.path.getmtime(self.cert_file), os.path.getmtime(self.key_file))
         with self.cert_lock:
-            if self.ssl_context is not None and mtime == self.cert_mtime:
+            try:
+                mtime = (os.stat(self.cert_file).st_mtime_ns, os.stat(self.key_file).st_mtime_ns)
+                if mtime == self.cert_mtime:
+                    return
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.load_cert_chain(self.cert_file, self.key_file)
+            except OSError:
+                # 续期时两个文件可能先后替换。保留可用证书，下次连接时再试。
                 return
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.load_cert_chain(self.cert_file, self.key_file)
             self.ssl_context = ctx
             self.cert_mtime = mtime
 
@@ -314,163 +338,209 @@ STATE = None
 
 def check_basic_auth(header_value, password):
     """校验 HTTP Basic,只比对密码,用户名随意"""
-    if not header_value or not header_value.startswith("Basic "):
+    if not password or not header_value or not header_value.lower().startswith("basic "):
         return False
     try:
-        decoded = base64.b64decode(header_value[6:]).decode("utf-8")
-    except (ValueError, UnicodeDecodeError):
+        decoded = base64.b64decode(header_value[6:], validate=True)
+    except ValueError:
         return False
-    _, _, supplied = decoded.partition(":")
-    return secrets.compare_digest(supplied, password)
+    _, sep, supplied = decoded.partition(b":")
+    return bool(sep) and secrets.compare_digest(supplied, password.encode("utf-8"))
+
+
+def render_node(title, running, traffic, fields, link_id="", uri=""):
+    """各协议独立显示服务状态、统计和导入操作。"""
+    status = '<span class="status ok">运行中</span>' if running else '<span class="status bad">已停止</span>'
+    tx, rx = (bytes_to_mib(value) for value in traffic)
+    rows = "".join(
+        '<div class="row"><dt>%s</dt><dd>%s</dd></div>' % (label, html_escape(str(value)))
+        for label, value in fields
+    )
+    if uri:
+        actions = f"""
+        <div class="actions">
+          <button type="button" data-copy="{link_id}">复制分享链接</button>
+          <details>
+            <summary>分享链接和二维码</summary>
+            <code id="{link_id}">{html_escape(uri)}</code>
+            {render_qr(uri)}
+          </details>
+        </div>"""
+    else:
+        actions = ""
+    return f"""
+    <section class="card node">
+      <div class="top"><h2>{title}</h2>{status}</div>
+      <div class="stats">
+        <div class="stat"><span>上行</span><b>{tx} MiB</b></div>
+        <div class="stat"><span>下行</span><b>{rx} MiB</b></div>
+      </div>
+      <dl>{rows}</dl>
+      {actions}
+    </section>"""
 
 
 def render_page(state):
-    """生成深色信息面板 HTML"""
-    running = hysteria_running()
-    tx, rx = fetch_traffic(state.traffic_url, state.password)
-    tx_text = bytes_to_mib(tx) if tx is not None else "--"
-    rx_text = bytes_to_mib(rx) if rx is not None else "--"
-    sub = state.sub_url()
-    qr = make_qr_svg(sub)
-    status_class = "ok" if running else "bad"
-    status_text = "运行中" if running else "已停止"
-    qr_block = qr if qr else "<p class='hint'>二维码生成失败,请复制订阅链接</p>"
-    ban_block = render_ban_block()
+    """仅在面板认证通过后生成包含连接信息的页面。"""
+    hy2_fields = [("服务器", state.server_host), ("UDP 端口", state.server_port)]
+    if state.dual:
+        hy2_fields.append(("SNI", state.server_host))
+        interval = state.env.get("HY2_HOP_INTERVAL")
+        if "-" in state.server_port and interval:
+            hy2_fields.append(("跳跃间隔", f"{interval} 秒"))
+        elif "-" not in state.server_port:
+            hy2_fields.append(("端口跳跃", "未启用"))
+    hy2 = render_node(
+        "Hysteria 2", service_running(state.hy2_unit),
+        fetch_traffic(state.traffic_url, state.hy2_password),
+        hy2_fields,
+        "hy2", state.env["HY2_URI"] if state.dual else "",
+    )
+    if state.dual:
+        title = "Hysteria 2 + VLESS REALITY"
+        vless = render_node(
+            "VLESS REALITY", service_running(XRAY_UNIT), fetch_xray_traffic(),
+            [("服务器", state.server_host), ("TCP 端口", state.env["VLESS_PORT"]),
+             ("SNI", state.env["VLESS_SNI"]), ("流控", "xtls-rprx-vision")],
+            "vless", state.env["VLESS_URI"],
+        )
+        sub_title = "统一订阅"
+        sub_hint = "用 Mihomo 客户端扫描二维码或粘贴订阅链接，可同时导入两个节点。"
+        nodes = f'<div class="grid">{hy2}{vless}</div>'
+        ban_block = ""
+    else:
+        title = "Hysteria 2"
+        sub_title = "客户端订阅"
+        sub_hint = "手机可直接扫描二维码导入订阅。"
+        nodes = hy2
+        ban_block = render_ban_block()
     return """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hysteria 2</title>
+<title>%(title)s</title>
 <style>
-:root { --bg:#0f1419; --card:#1a2332; --line:#2a3548; --text:#e8eef7; --muted:#8b9bb4; --green:#3ddc84; --red:#f07178; }
+:root { --bg:#0f1419; --card:#1a2332; --line:#34435a; --text:#e8eef7; --muted:#acbbd1; --green:#52e1a4; --red:#ff8d93; }
 * { box-sizing:border-box; }
 body { margin:0; background:var(--bg); color:var(--text); font-family:ui-sans-serif,"PingFang SC","Microsoft YaHei",sans-serif; }
-.wrap { max-width:920px; margin:0 auto; padding:20px 16px 32px; }
-.top { display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; }
-h1 { margin:0; font-size:22px; font-weight:650; }
-.dot { width:8px; height:8px; border-radius:50%%; display:inline-block; margin-right:6px; }
-.ok .dot { background:var(--green); }
-.bad .dot { background:var(--red); }
-.status { color:var(--muted); font-size:14px; }
-.grid { display:grid; grid-template-columns: 1fr 1.2fr; gap:16px; }
-@media (max-width:720px) { .grid { grid-template-columns:1fr; } }
-.card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px; }
-.qr { background:#fff; border-radius:12px; padding:14px; display:flex; justify-content:center; }
-.qr svg { width:220px; height:220px; display:block; }
+.wrap { max-width:940px; margin:0 auto; padding:24px 16px 32px; }
+.top { display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; gap:10px; }
+.top .dlbtn { white-space:nowrap; }
+h1,h2 { margin:0; font-size:22px; font-weight:650; }
+h2 { font-size:18px; }
+.status { font-size:14px; white-space:nowrap; }
+.status::before { content:""; display:inline-block; margin-right:6px; border-radius:50%%; width:8px; height:8px; background:currentColor; }
+.ok { color:var(--green); }
+.bad { color:var(--red); }
+.grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; align-items:start; }
+.card { min-width:0; background:var(--card); border:1px solid var(--line); border-radius:14px; padding:20px; }
+.subscription { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:24px; align-items:center; margin-bottom:16px; }
+.qr { background:white; border-radius:10px; width:100%%; max-width:240px; height:auto; display:block; margin:14px auto 0; }
+.subscription .qr { width:180px; margin:0 auto; }
 .stats { display:flex; gap:12px; margin-bottom:16px; }
-.stat { flex:1; background:#121a26; border-radius:10px; padding:12px 14px; }
-.stat b { display:block; font-size:22px; margin-top:4px; }
+.stat { flex:1; min-width:0; background:#121a26; border-radius:10px; padding:12px; }
+.stat b { display:block; font-size:20px; margin-top:4px; overflow-wrap:anywhere; }
 .stat span { color:var(--muted); font-size:12px; }
-.row { display:flex; gap:8px; margin:10px 0; align-items:flex-start; }
-.k { width:72px; color:var(--muted); flex-shrink:0; padding-top:8px; font-size:13px; }
-.v { flex:1; word-break:break-all; background:#121a26; border-radius:8px; padding:8px 10px; font-size:14px; }
-.btns { display:flex; gap:8px; flex-shrink:0; }
-button { background:#243044; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; cursor:pointer; }
-button:hover { border-color:var(--green); color:var(--green); }
-.foot { margin-top:16px; color:var(--muted); font-size:13px; line-height:1.6; }
-.hint { color:#666; }
+dl { margin:0; }
+.row { display:flex; gap:8px; margin-top:12px; font-size:14px; }
+dt { width:74px; color:var(--muted); flex-shrink:0; }
+dd { margin:0; overflow-wrap:anywhere; }
+code { display:block; padding:12px; margin:12px 0; border-radius:8px; background:#121a26; font-size:13px; line-height:1.5; overflow-wrap:anywhere; user-select:all; }
+.actions { margin-top:16px; padding-top:14px; border-top:1px solid var(--line); }
+.actions button { float:right; margin-left:6px; }
+summary { color:var(--green); cursor:pointer; font-size:14px; padding:11px 0; }
+details[open] code { clear:both; }
+.password { margin-top:6px; }
+button,.dlbtn { display:inline-block; background:#243044; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:10px 12px; cursor:pointer; text-decoration:none; font-size:14px; }
+button:hover,.dlbtn:hover { border-color:var(--green); color:var(--green); }
+.foot { margin:12px 0 0; color:var(--muted); font-size:13px; line-height:1.6; }
 .dlbox { margin-top:16px; }
-.dl { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
-.dlbtn { background:#243044; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:10px 12px; text-decoration:none; font-size:14px; }
-.dlbtn:hover { border-color:var(--green); color:var(--green); }
-.iplist { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+.dl,.iplist { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
 .ip { background:#121a26; border:1px solid var(--line); border-radius:8px; padding:6px 10px; font-size:13px; font-family:ui-monospace,monospace; }
+@media (max-width:720px) {
+  .grid,.subscription { grid-template-columns:minmax(0,1fr); gap:14px; }
+  .wrap { padding:18px 12px; }
+  .card { padding:16px; }
+  h1 { font-size:18px; }
+  .stat b { font-size:16px; }
+  .subscription button { width:100%%; }
+}
+@media (max-width:375px) { .actions button { float:none; width:100%%; margin:0; } }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <div class="top">
-    <h1>Hysteria 2</h1>
-    <div class="status %s"><span class="dot"></span>%s</div>
-  </div>
-  <div class="grid">
-    <div class="card">
-      <div class="qr">%s</div>
-      <p class="foot" style="margin:12px 0 0">手机扫描二维码导入订阅</p>
+<main class="wrap">
+  <header class="top">
+    <h1>%(title)s</h1>
+    <a class="dlbtn" href="/">刷新状态</a>
+  </header>
+  <section class="card subscription">
+    <div>
+      <h2>%(sub_title)s</h2>
+      <p class="foot">%(sub_hint)s</p>
+      <code id="sub">%(sub)s</code>
+      <button type="button" data-copy="sub">复制订阅链接</button>
     </div>
-    <div class="card">
-      <div class="stats">
-        <div class="stat"><span>上行</span><b>%s MiB</b></div>
-        <div class="stat"><span>下行</span><b>%s MiB</b></div>
-      </div>
-      <div class="row"><div class="k">服务器</div><div class="v">%s</div></div>
-      <div class="row"><div class="k">端口</div><div class="v">%s</div></div>
-      <div class="row">
-        <div class="k">密码</div>
-        <div class="v" id="pw">********</div>
-        <div class="btns"><button type="button" id="toggle">显示</button></div>
-      </div>
-      <div class="row">
-        <div class="k">订阅</div>
-        <div class="v" id="sub">%s</div>
-        <div class="btns"><button type="button" id="copy">复制链接</button></div>
-      </div>
-    </div>
-  </div>
-  <div class="card dlbox">
-    <div style="font-size:16px;font-weight:650;margin-bottom:8px">客户端下载</div>
-    <p class="foot" style="margin:0">这里提供官方最新正式版,由这台服务器代为从 GitHub 获取后给你下载,无需 VPN / 代理。没有节点时也能先装上 Clash,再导入上方订阅即可使用。首次点击可能需要等待一会儿。</p>
+    %(qr)s
+  </section>
+  %(nodes)s
+  <details class="password">
+    <summary>查看 Hysteria 2 连接密码</summary>
+    <code>%(password)s</code>
+  </details>
+  <p class="foot">流量按服务启动以来的累计值显示。请妥善保管订阅、分享链接及二维码，获得它们的人可以使用你的节点。</p>
+  <section class="card dlbox">
+    <h2>客户端下载</h2>
+    <p class="foot">点击后，服务器会从 GitHub 下载官方最新正式版。首次下载可能需要稍等。</p>
     <div class="dl">
       <a class="dlbtn" href="/clients/windows">Windows 64 位 (Clash Verge)</a>
       <a class="dlbtn" href="/clients/android">安卓 64 位 (ClashMeta)</a>
       <a class="dlbtn" href="/clients/linux">Linux 64 位 deb (Clash Verge)</a>
     </div>
-  </div>
-  %s
-  <p class="foot">订阅链接含随机路径,不要发到群里。面板服务停止后,Clash 将无法在线更新该订阅。</p>
-</div>
+  </section>
+  %(ban_block)s
+</main>
 <script>
-var realPw = %s;
-var hidden = true;
-document.getElementById("toggle").onclick = function () {
-  hidden = !hidden;
-  document.getElementById("pw").textContent = hidden ? "********" : realPw;
-  this.textContent = hidden ? "显示" : "隐藏";
-};
-document.getElementById("copy").onclick = function () {
-  var t = document.getElementById("sub").textContent;
-  var btn = this;
-  function done(ok) {
-    btn.textContent = ok ? "已复制" : "复制失败,请手动选择";
-    setTimeout(function () { btn.textContent = "复制链接"; }, 1500);
-  }
-  function fallback() {
-    // HTTP 页面没有 Clipboard API,用隐藏文本框走 execCommand
-    var ta = document.createElement("textarea");
-    ta.value = t;
-    ta.setAttribute("readonly", "");
-    ta.style.cssText = "position:fixed;top:0;left:0;opacity:0";
-    document.body.appendChild(ta);
-    ta.focus();
-    ta.select();
-    ta.setSelectionRange(0, ta.value.length);
-    var ok = false;
-    try { ok = document.execCommand("copy"); } catch (e) {}
-    document.body.removeChild(ta);
-    done(ok);
-  }
-  if (navigator.clipboard && window.isSecureContext) {
-    navigator.clipboard.writeText(t).then(function () { done(true); }).catch(fallback);
-    return;
-  }
-  fallback();
-};
+document.querySelectorAll("[data-copy]").forEach(function (btn) {
+  var label = btn.textContent;
+  btn.onclick = function () {
+    var text = document.getElementById(btn.dataset.copy).textContent;
+    function done(ok) {
+      btn.textContent = ok ? "已复制" : "请手动复制";
+      setTimeout(function () { btn.textContent = label; }, 1500);
+    }
+    function fallback() {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = false;
+      try { ok = document.execCommand("copy"); } catch (e) {}
+      ta.remove();
+      done(ok);
+    }
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(function () { done(true); }).catch(fallback);
+    } else {
+      fallback();
+    }
+  };
+});
 </script>
 </body>
 </html>
-""" % (
-        status_class,
-        status_text,
-        qr_block,
-        html_escape(tx_text),
-        html_escape(rx_text),
-        html_escape(state.server_host),
-        html_escape(state.server_port),
-        html_escape(sub),
-        ban_block,
-        json.dumps(state.password, ensure_ascii=False),
-    )
+""" % {
+        "title": title,
+        "sub_title": sub_title,
+        "sub_hint": sub_hint,
+        "sub": html_escape(state.sub_url()),
+        "qr": render_qr(state.sub_url()),
+        "nodes": nodes,
+        "password": html_escape(state.hy2_password),
+        "ban_block": ban_block,
+    }
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -480,11 +550,10 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def send_unauthorized(self):
-        self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="Hysteria2"')
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.end_headers()
-        self.wfile.write(b"auth required")
+        self.send_bytes(
+            401, "text/plain; charset=utf-8", "auth required",
+            {"WWW-Authenticate": 'Basic realm="Hysteria2", charset="UTF-8"'},
+        )
 
     def send_bytes(self, code, content_type, body, extra=None):
         if not isinstance(body, bytes):
@@ -493,6 +562,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         if extra:
             for k, v in extra.items():
                 self.send_header(k, v)
@@ -525,7 +597,7 @@ class Handler(BaseHTTPRequestHandler):
         state = STATE
         path = self.path.split("?", 1)[0]
         sub_path = "/%s/h2.yaml" % state.token
-        if path == sub_path:
+        if secrets.compare_digest(path.encode("utf-8"), sub_path.encode("utf-8")):
             try:
                 with open(state.yaml_path, "rb") as f:
                     data = f.read()
@@ -554,7 +626,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_bytes(404, "text/plain; charset=utf-8", "not found")
                     return
                 try:
-                    filepath, filename = ensure_client_file(kind)
+                    filepath, filename = ensure_client_file(kind, state.cache_dir)
                     self.send_file(filepath, filename)
                 except Exception:
                     self.send_bytes(
@@ -581,8 +653,17 @@ class PanelServer(ThreadingHTTPServer):
         sock.settimeout(30)
         STATE.reload_cert_if_needed()
         if STATE.ssl_context is not None:
-            sock = STATE.ssl_context.wrap_socket(sock, server_side=True)
+            # 在请求线程第一次读取时握手，避免慢连接阻塞其他订阅请求。
+            sock = STATE.ssl_context.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
         return sock, addr
+
+
+class DualStackPanelServer(PanelServer):
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
 
 
 def main():
@@ -592,9 +673,11 @@ def main():
         STATE.reload_cert_if_needed()
         if STATE.ssl_context is None:
             raise SystemExit("USE_TLS=1 但证书文件不可读")
-    server = PanelServer(("0.0.0.0", STATE.port), Handler)
-    scheme = STATE.public_scheme()
-    print("h2-panel listening on %s://0.0.0.0:%s" % (scheme, STATE.port))
+    if STATE.dual and socket.has_dualstack_ipv6():
+        server = DualStackPanelServer(("::", STATE.port), Handler)
+    else:
+        server = PanelServer(("0.0.0.0", STATE.port), Handler)
+    print("h2-panel listening on port %s (%s)" % (STATE.port, STATE.public_scheme()))
     server.serve_forever()
 
 

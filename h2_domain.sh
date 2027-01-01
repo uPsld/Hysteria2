@@ -14,7 +14,7 @@ NC='\033[0m' # No Color
 # 面板监听端口
 PANEL_PORT=18080
 # 本项目配套脚本和面板的下载地址
-REPO_RAW="https://raw.githubusercontent.com/uPsld/Hysteria2/main"
+REPO_RAW="https://raw.githubusercontent.com/uPsld/Hysteria2/feat/hy2-vless"
 
 # 将 YAML 值写成双引号字符串,避免被解析成数字或布尔值
 yaml_quote() {
