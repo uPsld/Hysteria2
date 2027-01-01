@@ -11,10 +11,6 @@
 
 💯 本项目是我抄别人的，自己用ai加了点功能。原作者在这（georgetime1970/Hysteria2）
 
-如果安装部署遇到问题,请加入 [![Static Badge](https://img.shields.io/badge/Telegram-blue%3Flogo%3Dtelegram?logo=telegram&color=blue)](https://t.me/Amazing_George) https://t.me/Amazing_George
-
-请直接将问题发送到群里,看到会及时回复
-
 </div>
 
 ## 双协议一键安装
