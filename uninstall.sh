@@ -27,7 +27,7 @@ fi
 # 从服务端配置读取 Hysteria 监听端口,供后面询问是否删除 ufw 规则
 HY2_PORT=""
 if [ -f /etc/hysteria/config.yaml ]; then
-    HY2_PORT=$(grep -E '^listen:' /etc/hysteria/config.yaml | head -n 1 | sed 's/.*://;s/[^0-9]//g')
+    HY2_PORT=$(sed -nE 's/^listen:[[:space:]]*:([0-9]{1,5}(-[0-9]{1,5})?)[[:space:]]*$/\1/p' /etc/hysteria/config.yaml | head -n 1)
 fi
 
 # 1. === 停止并移除信息面板 ===
@@ -78,11 +78,17 @@ fi
 
 # 6. === 可选: 删除 Hysteria 端口的 ufw 规则 ===
 if command -v ufw >/dev/null 2>&1 && [ -n "$HY2_PORT" ]; then
-    read -p "是否删除 ufw 中 UDP/TCP ${HY2_PORT} 规则? 若该端口还提供其他服务请选 n [y/N]: " DEL_PORT
+    PROTOCOL="UDP/TCP"
+    [[ "$HY2_PORT" == *-* ]] && PROTOCOL="UDP"
+    read -p "是否删除 ufw 中 $PROTOCOL ${HY2_PORT} 规则? 若还提供其他服务请选 n [y/N]: " DEL_PORT
     if [[ "$DEL_PORT" =~ ^[Yy]$ ]]; then
-        ufw --force delete allow "$HY2_PORT" >/dev/null 2>&1 || true
-        ufw --force delete allow "$HY2_PORT"/udp >/dev/null 2>&1 || true
-        ufw --force delete allow "$HY2_PORT"/tcp >/dev/null 2>&1 || true
+        if [[ "$HY2_PORT" == *-* ]]; then
+            ufw --force delete allow "${HY2_PORT/-/:}/udp" >/dev/null 2>&1 || true
+        else
+            ufw --force delete allow "$HY2_PORT" >/dev/null 2>&1 || true
+            ufw --force delete allow "$HY2_PORT"/udp >/dev/null 2>&1 || true
+            ufw --force delete allow "$HY2_PORT"/tcp >/dev/null 2>&1 || true
+        fi
         echo "已尝试删除 ufw 规则: $HY2_PORT"
     fi
     if [ "$HY2_PORT" != "443" ]; then

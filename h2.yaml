@@ -2,7 +2,9 @@ proxies:
   - name: Hysteria2-Server
     type: hysteria2
     server: 1.1.1.1 <你的服务器ip 或 域名>
-    port: 443 <你设置的端口>
+    port: 443  # 单端口，启用跳跃时改为端口段的起始值（例如 20000）
+    # ports: "20000-20100"
+    # hop-interval: 30  # 秒
     password: your_password_here <你的密码>
     sni: 1.1.1.1 <你的服务器ip 或 域名 必须与 server字段 一致>
     obfs: salamander
