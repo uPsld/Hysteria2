@@ -106,7 +106,10 @@ if systemctl list-unit-files fail2ban.service >/dev/null 2>&1; then
     if [[ "$DEL_F2B" =~ ^[Yy]$ ]]; then
         systemctl disable --now fail2ban >/dev/null 2>&1 || true
         apt remove -y fail2ban >/dev/null 2>&1 || true
-        rm -f /etc/fail2ban/jail.local
+        jail=/etc/fail2ban/jail.d/hy2-sshd.local
+        if [[ -f "$jail" && ! -L "$jail" ]] && grep -Fxq "# Managed by Hysteria2 fail2ban.sh" "$jail"; then
+            rm -f -- "$jail"
+        fi
         echo "已卸载 fail2ban"
     else
         echo "已保留 fail2ban"

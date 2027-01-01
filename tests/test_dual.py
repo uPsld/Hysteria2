@@ -91,6 +91,12 @@ class DualConfigTest(unittest.TestCase):
         self.assertNotIn("cloudflare.ini", str(units))
         self.assertNotIn("xray.json", units[conf.PANEL])
         self.assertIn("CAP_NET_ADMIN", units[conf.HY2])
+        self.assertIn("DynamicUser=yes", units[conf.PANEL])
+        self.assertIn(f"SupplementaryGroups={dual.STATUS_GROUP}", units[conf.PANEL])
+        self.assertIn(f"SocketGroup={dual.STATUS_GROUP}", units[dual.SSH_SOCKET])
+        self.assertIn("SocketMode=0660", units[dual.SSH_SOCKET])
+        self.assertIn("ExecStart=/usr/bin/fail2ban-client status sshd\n", units[dual.SSH_QUERY])
+        self.assertIn("StandardInput=null", units[dual.SSH_QUERY])
         cfg.udp = "443"
         self.assertNotIn("ports", cfg.subscription()["proxies"][0])
         self.assertNotIn("CAP_NET_ADMIN", dual.units(cfg)[conf.HY2])
@@ -127,6 +133,34 @@ class DeploymentTest(unittest.TestCase):
                 (stage / name).write_text("test executable")
 
         stack.enter_context(patch("dual.download_binaries", side_effect=download))
+
+    def test_fail2ban_prompt(self):
+        with patch("builtins.input", return_value="n"):
+            dual.optional_fail2ban()
+        self.system.assert_not_called()
+        with patch("builtins.input", side_effect=["?", ""]):
+            dual.optional_fail2ban()
+        self.system.assert_called_once_with(["bash", str(dual.LIB / "fail2ban.sh")])
+
+    def test_add_fail2ban_to_existing_deployment(self):
+        dual.install(None)
+        before = {p: p.read_bytes() for p in dual.ETC.iterdir()}
+        state = conf.Settings(**json.loads(dual.STATE.read_text()))
+        for name in (dual.SSH_SOCKET, dual.SSH_QUERY):
+            (dual.UNITS / name).unlink()
+        (dual.LIB / "fail2ban.sh").unlink()
+        self.run.reset_mock()
+        self.cert.reset_mock()
+        dual.add_fail2ban(state)
+        self.cert.assert_not_called()
+        self.assertEqual(before, {p: p.read_bytes() for p in dual.ETC.iterdir()})
+        self.assertTrue((dual.UNITS / dual.SSH_SOCKET).is_file())
+        self.assertTrue((dual.LIB / "fail2ban.sh").is_file())
+        self.run.assert_any_call("bash", dual.SRC / "fail2ban.sh")
+        self.run.assert_any_call("systemctl", "restart", conf.PANEL)
+        for cmd in self.run.call_args_list:
+            self.assertNotIn(conf.HY2, cmd.args)
+            self.assertNotIn(conf.XRAY, cmd.args)
 
     def test_reinstall_then_remove(self):
         dual.install(None)

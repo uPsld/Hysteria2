@@ -171,48 +171,53 @@ def ensure_client_file(kind, cache_dir=CLIENT_CACHE_DIR):
     return dest, name
 
 
-def fail2ban_status():
-    """读取 fail2ban sshd 监狱的当前封禁列表,未安装或未运行则说明原因"""
+SSH_STATUS_SOCKET = "/run/hy2-vless-sshd.sock"
+
+
+def read_ssh_status():
+    """双协议面板只接收固定查询的输出，不能向 Fail2ban 发送管理命令。"""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(3)
+        sock.connect(SSH_STATUS_SOCKET)
+        with sock.makefile("rb") as stream:
+            return stream.read(1024 * 1024)
+
+
+def fail2ban_status(dual=False):
+    """读取 sshd 防护状态，保留 IPv6 地址中的冒号。"""
+    if not service_running("fail2ban"):
+        return {"ok": False, "reason": "Fail2ban 未安装或未运行"}
     try:
-        active = subprocess.call(
-            ["systemctl", "is-active", "--quiet", "fail2ban"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ) == 0
-        if not active:
-            return {"ok": False, "reason": "fail2ban 未运行"}
-        out = subprocess.check_output(
-            ["fail2ban-client", "status", "sshd"],
-            stderr=subprocess.STDOUT,
-            timeout=5,
-        )
-        text = out.decode("utf-8", errors="replace")
-    except FileNotFoundError:
-        return {"ok": False, "reason": "未安装 fail2ban"}
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        return {"ok": False, "reason": "无法读取 fail2ban 状态"}
-    current = "0"
-    total = "0"
-    ips = []
-    for line in text.splitlines():
-        if "Currently banned" in line:
-            current = line.split(":")[-1].strip()
-        elif "Total banned" in line:
-            total = line.split(":")[-1].strip()
-        elif "Banned IP list" in line:
-            rest = line.split(":", 1)[-1].strip()
-            ips = rest.split() if rest else []
+        if dual:
+            out = read_ssh_status()
+        else:
+            out = subprocess.check_output(
+                ["fail2ban-client", "status", "sshd"], stderr=subprocess.DEVNULL, timeout=5,
+            )
+    except (OSError, subprocess.SubprocessError):
+        return {"ok": False, "reason": "无法读取 Fail2ban 的 SSH 封禁状态"}
+    values = {}
+    for line in out.decode("utf-8", errors="replace").splitlines():
+        name, _, value = line.partition(":")
+        for key in ("Currently banned", "Total banned", "Banned IP list"):
+            if name.rstrip().endswith(key):
+                values[key] = value.strip()
+    current = values.get("Currently banned", "")
+    total = values.get("Total banned", "")
+    ips = values.get("Banned IP list", "").split()
+    if not current.isdecimal() or not total.isdecimal() or current != str(len(ips)):
+        return {"ok": False, "reason": "未取得完整的 sshd 封禁列表，请检查 Fail2ban 配置"}
     return {"ok": True, "current": current, "total": total, "ips": ips}
 
 
-def render_ban_block():
+def render_ban_block(dual=False):
     """生成 SSH 黑名单卡片 HTML"""
-    info = fail2ban_status()
+    info = fail2ban_status(dual)
     if not info["ok"]:
         return (
             '<div class="card dlbox">'
             '<div style="font-size:16px;font-weight:650;margin-bottom:8px">SSH 黑名单</div>'
-            '<p class="foot" style="margin:0">%s。安装 fail2ban 后可在此查看被封禁的 IP。</p>'
+            '<p class="foot" style="margin:0">%s。</p>'
             "</div>"
         ) % html_escape(info["reason"])
     if info["ips"]:
@@ -407,13 +412,12 @@ def render_page(state):
         sub_title = "统一订阅"
         sub_hint = "用 Mihomo 客户端扫描二维码或粘贴订阅链接，可同时导入两个节点。"
         nodes = f'<div class="grid">{hy2}{vless}</div>'
-        ban_block = ""
     else:
         title = "Hysteria 2"
         sub_title = "客户端订阅"
         sub_hint = "手机可直接扫描二维码导入订阅。"
         nodes = hy2
-        ban_block = render_ban_block()
+    ban_block = render_ban_block(state.dual)
     return """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>

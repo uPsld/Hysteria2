@@ -29,6 +29,12 @@ bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/feat/hy2-vle
 
 HY2 默认使用 UDP `20000-20100`，每 30 秒跳跃。VLESS 默认使用 TCP `443`，HTTPS 面板和订阅使用 TCP `18080`。请在安全组放行所选端口。
 
+双协议安装完成时可选装 Fail2ban 防护 SSH，默认选 `Y`。**已装双协议的服务器**可单独执行以下命令补装并更新面板，不会重新申请证书或重启两个节点。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/feat/hy2-vless/dual.sh) fail2ban
+```
+
 **[双协议安装示例、面板预览、更新与卸载](docs/dual.md)**
 
 > 已安装原版时，请先检查端口冲突。双协议模式有独立的管理和卸载命令。以下内容仅适用于单独安装 HY2。

@@ -82,18 +82,22 @@ class PanelTest(unittest.TestCase):
             self.assertEqual(request("/test-token/h2.yaml", method="HEAD")[1], "")
 
     def test_dual_page(self):
-        units = self.enter_patch(panel, "service_running", side_effect=[True, False])
+        units = self.enter_patch(panel, "service_running", side_effect=[True, False, True])
+        self.enter_patch(panel, "read_ssh_status", return_value=(
+            b"|- Currently banned: 2\n|- Total banned: 12\n`- Banned IP list: 192.0.2.1 2001:db8::abcd\n"
+        ))
         hy2 = self.enter_patch(panel, "fetch_traffic", return_value=(1048576, 2097152))
         self.enter_patch(panel, "fetch_xray_traffic", return_value=(3145728, 4194304))
         qr = self.enter_patch(panel.subprocess, "check_output", return_value=b"<svg/>")
         head, body = request("/", DUAL["PANEL_PASSWORD"])
         self.assertIn("200 OK", head)
         self.assertEqual(units.call_args_list,
-                         [call("hy2-vless-hy2.service"), call("hy2-vless-xray.service")])
+                         [call("hy2-vless-hy2.service"), call("hy2-vless-xray.service"), call("fail2ban")])
         hy2.assert_called_once_with(self.state.traffic_url, DUAL["HY2_PASSWORD"])
         for text in ("运行中", "已停止", "1.00 MiB", "2.00 MiB", "3.00 MiB", "4.00 MiB",
                      "20000-20100", "15 秒", "8443", "www.example.org", "a=b&amp;c=d", "vless://",
-                     "https://example.org:18080/test-token/h2.yaml", "&lt;/script&gt;"):
+                     "https://example.org:18080/test-token/h2.yaml", "&lt;/script&gt;",
+                     "SSH 黑名单", "192.0.2.1", "2001:db8::abcd", "累计封禁</span><b>12"):
             self.assertIn(text, body)
         self.assertNotIn(DUAL["PANEL_PASSWORD"], body)
         self.assertNotIn(DUAL["HY2_PASSWORD"], body)
@@ -101,6 +105,19 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(body.count("data:image/svg+xml;base64,"), 3)
         self.assertCountEqual([c.kwargs["input"].decode() for c in qr.call_args_list],
                               [DUAL["HY2_URI"], DUAL["VLESS_URI"], self.state.sub_url()])
+
+    def test_readonly_ssh_socket(self):
+        self.enter_patch(panel, "service_running", return_value=True)
+        self.enter_patch(panel.subprocess, "check_output", side_effect=AssertionError("不访问控制接口"))
+        sock = self.enter_patch(panel.socket, "socket").return_value.__enter__.return_value
+        stream = sock.makefile.return_value.__enter__.return_value
+        stream.read.side_effect = [b"Currently banned: 0\nTotal banned: 3\nBanned IP list:\n",
+                                   b"Currently banned: 1\nTotal banned: 3\n", TimeoutError()]
+        self.assertIn("当前没有被封禁", panel.render_ban_block(True))
+        sock.connect.assert_called_once_with("/run/hy2-vless-sshd.sock")
+        sock.sendall.assert_not_called()
+        self.assertIn("未取得完整", panel.render_ban_block(True))
+        self.assertIn("无法读取", panel.render_ban_block(True))
 
     def test_hy2_traffic(self):
         urlopen = self.enter_patch(panel.urllib.request, "urlopen",

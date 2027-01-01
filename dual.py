@@ -33,9 +33,12 @@ STATE = ETC / "settings.json"
 CF = ETC / "cloudflare.ini"
 TIMER = "hy2-vless-renew.timer"
 RENEW = "hy2-vless-renew.service"
+SSH_SOCKET = "hy2-vless-sshd.socket"
+SSH_QUERY = "hy2-vless-sshd@.service"
+STATUS_GROUP = "hy2-vless-status"
 SERVICES = {"hy2": HY2, "vless": XRAY, "panel": PANEL}
-START_UNITS = (*SERVICES.values(), TIMER)
-SCRIPTS = ("dual.py", "dual_config.py", "dual_release.py", "h2-panel.py")
+START_UNITS = (*SERVICES.values(), TIMER, SSH_SOCKET)
+SCRIPTS = ("dual.py", "dual_config.py", "dual_release.py", "h2-panel.py", "fail2ban.sh")
 
 
 def run(*args, **options):
@@ -182,7 +185,40 @@ LoadCredential=h2.yaml:{ETC}/h2.yaml
 {certs}
 Environment=PANEL_ENV=/run/credentials/{PANEL}/panel.env
 CacheDirectory=hy2-vless-panel
+SupplementaryGroups={STATUS_GROUP}
 CapabilityBoundingSet="""),
+        # 面板只能读取固定命令的输出，不授予 Fail2ban 控制接口的访问权限。
+        SSH_SOCKET: f"""[Unit]
+Description=Read-only SSH ban status for the HTTPS panel
+
+[Socket]
+ListenStream=/run/hy2-vless-sshd.sock
+SocketGroup={STATUS_GROUP}
+SocketMode=0660
+Accept=yes
+RemoveOnStop=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target
+""",
+        SSH_QUERY: """[Unit]
+Description=Read SSH jail status for the HTTPS panel
+ConditionPathExists=/usr/bin/fail2ban-client
+
+[Service]
+ExecStart=/usr/bin/fail2ban-client status sshd
+StandardInput=null
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=5s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX
+""",
         RENEW: f"""[Unit]
 Description=Renew HY2 and panel certificate
 Wants=network-online.target
@@ -295,7 +331,7 @@ def check_services(cfg):
 
 def install(old):
     if not old and (ETC.exists() and any(ETC.iterdir()) or LIB.exists()
-                    or any((UNITS / name).exists() for name in (*SERVICES.values(), TIMER, RENEW))):
+                    or any((UNITS / name).exists() for name in (*START_UNITS, RENEW, SSH_QUERY))):
         raise RuntimeError("已有同名目录或服务且缺少安装记录，未覆盖。请检查 /etc/hy2-vless。")
     inputs, token = collect(old)
     preflight(inputs, old)
@@ -328,6 +364,7 @@ def install(old):
                 if token:
                     write(CF, f"dns_cloudflare_api_token = {token}\n")
                 issue_certificate(cfg.host)
+                run("groupadd", "--system", "--force", STATUS_GROUP)
                 for name in ("hysteria", "xray"):
                     write(LIB / name, stage / name, 0o755)
                 for name in SCRIPTS:
@@ -361,10 +398,49 @@ def install(old):
     status(cfg)
 
 
+def optional_fail2ban():
+    """SSH 防护独立安装，失败时保留已经运行的两个节点。"""
+    while True:
+        choice = input("是否安装 Fail2ban 防止 SSH 暴力破解？[Y/n] ").strip().lower()
+        if choice in ("n", "no"):
+            return
+        if choice in ("", "y", "yes"):
+            break
+        print("请输入 y 或 n。")
+    if subprocess.call(["bash", str(LIB / "fail2ban.sh")]) != 0:
+        print(f"Fail2ban 未配置成功，双协议服务已保留。可执行 {LIB}/dual.py fail2ban 重试。", file=sys.stderr)
+
+
+def add_fail2ban(cfg):
+    """旧版本补装时仅更新管理程序和面板，不重新申请证书或重启节点。"""
+    run("bash", SRC / "fail2ban.sh")
+    run("groupadd", "--system", "--force", STATUS_GROUP)
+    panel_units = units(cfg)
+    was_enabled = subprocess.call(["systemctl", "is-enabled", "--quiet", SSH_SOCKET]) == 0
+    try:
+        with ExitStack() as changes:
+            for name in SCRIPTS:
+                if SRC != LIB:
+                    mode = 0o755 if name == "dual.py" else 0o644
+                    changes.enter_context(replacing(LIB / name, SRC / name, mode))
+            for name in (PANEL, SSH_QUERY, SSH_SOCKET):
+                changes.enter_context(replacing(UNITS / name, panel_units[name], 0o644))
+            run("systemctl", "daemon-reload")
+            run("systemctl", "enable", "--now", SSH_SOCKET)
+            run("systemctl", "restart", PANEL)
+    except BaseException:
+        if not was_enabled:
+            subprocess.call(["systemctl", "disable", "--now", SSH_SOCKET])
+        subprocess.call(["systemctl", "daemon-reload"])
+        subprocess.call(["systemctl", "restart", PANEL])
+        raise
+    print("SSH 防护已启用。刷新 HTTPS 面板即可查看封禁列表。")
+
+
 def uninstall(cfg):
     if input("卸载双协议服务、订阅、凭据和本项目添加的防火墙规则？[y/N] ").lower() != "y":
         return
-    run("systemctl", "disable", "--now", *SERVICES.values(), TIMER)
+    run("systemctl", "disable", "--now", *START_UNITS)
     run("systemctl", "stop", RENEW)
     firewall(set(), rules(cfg))
     for name in units(cfg):
@@ -377,13 +453,13 @@ def uninstall(cfg):
     for directory in (ETC, LIB):
         if not any(directory.iterdir()):
             directory.rmdir()
-    print(f"已卸载，保留 {DATA} 中的证书以便重装。请同步清理云安全组。")
+    print(f"已卸载，保留 Fail2ban 防护和 {DATA} 中的证书。请同步清理云安全组。")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", nargs="?", default="install",
-                        choices=("install", "status", "restart", "uninstall"))
+                        choices=("install", "fail2ban", "status", "restart", "uninstall"))
     parser.add_argument("service", nargs="?", choices=tuple(SERVICES))
     args = parser.parse_args()
     if (args.action == "restart") != bool(args.service):
@@ -402,8 +478,11 @@ def main():
             run("apt-get", "install", "-y", "ca-certificates", "certbot",
                 "python3-certbot-dns-cloudflare", "nftables", "qrencode", "iproute2")
             install(old)
+            optional_fail2ban()
         elif not old:
             raise RuntimeError("未检测到双协议安装记录")
+        elif args.action == "fail2ban":
+            add_fail2ban(old)
         elif args.action == "status":
             status(old)
         elif args.action == "restart":

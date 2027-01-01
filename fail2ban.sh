@@ -1,87 +1,114 @@
 #!/bin/bash
+# 仅管理本项目的 SSH 防护片段，不覆盖现有 jail.local。
+set -euo pipefail
 
-# 检查是否以 root 权限运行
-if [ "$EUID" -ne 0 ]; then
-    echo "请使用 root 权限运行此脚本 (sudo)"
+if (( EUID != 0 )); then
+    echo "请使用 root 权限安装 Fail2ban" >&2
     exit 1
 fi
 
-# 设置颜色
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-NC='\033[0m' # No Color
+config=/etc/fail2ban
+jail="$config/jail.d/hy2-sshd.local"
+marker="# Managed by Hysteria2 fail2ban.sh"
 
-echo
-echo -e "${GREEN}fail2ban 是用于保护服务器,防止 SSH 端口被恶意爆破的程序${NC}"
-echo -e "${GREEN}你将自定义设置失败几次后封禁恶意 IP 和封禁的时长${NC}"
-echo "😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎"
-echo
-# 获取用户输入的失败次数和封禁时间
-read -p "请输入允许的最大失败登录次数（默认 3 次）: " MAXRETRY
-MAXRETRY=${MAXRETRY:-3}   
-read -p "请输入封禁时间，单位为秒（默认 864000 秒 10天）: " BAN_TIME
-BAN_TIME=${BAN_TIME:-864000}
-
-# 使用 curl 从外部服务获取公网 IP
-PUBLIC_IP=$(curl -s --max-time 5 https://ifconfig.me \
-  || curl -s --max-time 5 https://api.ipify.org \
-  || curl -s --max-time 5 https://ipinfo.io/ip \
-  || curl -s --max-time 5 https://checkip.amazonaws.com)
-if [ -z "$PUBLIC_IP" ]; then
-    echo "❌ 无法获取公网 IP，退出..."
-    exit 1
-else
-    echo "✅ 公网 IP: $PUBLIC_IP"
+# 已生效的其他 SSH 防护直接沿用，避免覆盖管理员的阈值、端口或白名单。
+if [[ ! -f "$jail" ]] && command -v fail2ban-client >/dev/null &&
+        fail2ban-client status sshd 2>/dev/null; then
+    echo "已启用 SSH 防护，沿用已有的 Fail2ban 配置。"
+    exit 0
 fi
+for file in "$config/jail.local" "$config"/jail.d/*.{conf,local}; do
+    [[ -f "$file" ]] || continue
+    if [[ "$file" == "$jail" ]]; then
+        if [[ -L "$file" ]] || ! grep -Fxq "$marker" "$file"; then
+            echo "$file 不是本项目创建的配置，已保留。" >&2
+            exit 1
+        fi
+    elif [[ "$file" != "$config/jail.d/defaults-debian.conf" ]] &&
+            grep -Eiq '^[[:space:]]*\[sshd\]' "$file"; then
+        echo "检测到已有的 sshd 配置 $file，已保留。请检查 fail2ban-client status sshd。" >&2
+        exit 1
+    fi
+done
 
-# 安装 fail2ban
-apt update
-apt install fail2ban -y
+read_number() {
+    local value
+    while true; do
+        read -r -p "$1（默认 $2）: " value || return 1
+        value=${value:-$2}
+        if [[ "$value" =~ ^[1-9][0-9]{0,8}$ ]]; then
+            printf '%s' "$value"
+            return
+        fi
+        echo "请输入不超过 9 位的正整数。" >&2
+    done
+}
 
-# 写入配置文件, 使用这个服务器代理的节点登录,不会被封禁
-cat > /etc/fail2ban/jail.local << EOF
-[DEFAULT]
-bantime = $BAN_TIME
-findtime = 600
-maxretry = $MAXRETRY
-ignoreip = 127.0.0.1/8 ::1 $PUBLIC_IP
+echo "Fail2ban 将保护 SSH 登录。默认 10 分钟内失败 3 次，封禁 10 天。"
+maxretry=$(read_number "允许的最大失败登录次数" 3)
+bantime=$(read_number "封禁时间，单位为秒" 864000)
 
+# 兼容自定义端口和多端口，当前连接的第 4 列是 SSH 服务端端口。
+read -r client_ip _ _ session_port <<< "${SSH_CONNECTION:-}"
+ports=$(
+    {
+        printf '%s\n' "$session_port"
+        sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' || true
+    } | awk '/^[0-9]+$/ && $1 > 0 && $1 <= 65535 && !seen[$1]++' | paste -sd, -
+)
+ports=${ports:-22}
+
+apt-get update
+apt-get install -y fail2ban python3-systemd nftables
+# 精简系统可能只有 nft，没有默认封禁动作依赖的 iptables 命令。
+banaction=nftables
+if [[ ! -f "$config/action.d/nftables.conf" ]]; then
+    banaction=nftables-multiport
+fi
+work=$(mktemp -d "$config/jail.d/.hy2.XXXXXXXX")
+restore() {
+    local rc=$?
+    if (( rc != 0 )) && [[ -f "$work/installed" ]]; then
+        if [[ -f "$work/original" ]]; then
+            mv -f "$work/original" "$jail"
+        else
+            rm -f -- "$jail"
+        fi
+        fail2ban-client reload >/dev/null 2>&1 || true
+        echo "SSH 防护未生效，已撤回本次配置变更。请检查 journalctl -u fail2ban。" >&2
+    fi
+    rm -rf -- "$work"
+}
+trap restore EXIT
+if [[ -f "$jail" ]]; then
+    cp -p "$jail" "$work/original"
+fi
+cat > "$work/new" <<EOF
+$marker
 [sshd]
 enabled = true
 backend = systemd
+banaction = $banaction
+port = $ports
+findtime = 600
+maxretry = $maxretry
+bantime = $bantime
 EOF
-
-# 检查配置语法
-fail2ban-client -d >/dev/null 2>&1
-if [ $? -ne 0 ]; then
-    echo "❌ 配置有误，请检查 /etc/fail2ban/jail.local"
-    exit 1
-fi
-
-# 启动并设置开机自启 fail2ban 服务
+mv -f "$work/new" "$jail"
+touch "$work/installed"
+fail2ban-client -t
 systemctl enable --now fail2ban
-
-# 等待 fail2ban socket 就绪,服务刚启动时客户端可能还连不上
-FAIL2BAN_READY=false
-for i in $(seq 1 10); do
+for ((i=0; i<10; i++)); do
     if fail2ban-client ping >/dev/null 2>&1; then
-        FAIL2BAN_READY=true
         break
     fi
     sleep 1
 done
-
-# 查看Fail2ban状态
-echo
-echo -e "${GREEN}检查fail2ban状态  显示 Active: active (running) 即为成功${NC}"
-systemctl status fail2ban | head -n 10
-
-# 显示爆破状态信息
-echo
-echo -e "${GREEN}✅ fail2ban 已成功安装并配置完成！${NC}"
-echo -e "${GREEN}使用命令 sudo fail2ban-client status sshd 即可查看以下封禁情况${NC}"
-if [ "$FAIL2BAN_READY" = true ]; then
-    fail2ban-client status sshd
-else
-    echo -e "${RED}socket 尚未就绪,请稍后手动执行: sudo fail2ban-client status sshd${NC}"
+# 软件包安装时服务可能已启动，需要显式加载新片段。
+fail2ban-client reload
+if [[ "$client_ip" =~ ^[0-9a-fA-F:.]+$ ]]; then
+    # 只对当前会话来源临时放行，不改动已有的 ignoreip。
+    fail2ban-client set sshd addignoreip "$client_ip" >/dev/null
 fi
+fail2ban-client status sshd
+echo "Fail2ban 的 SSH 防护已启用，保护端口 $ports。"

@@ -36,8 +36,21 @@ bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/feat/hy2-vle
 | HY2 密码 | 回车随机生成，或输入 12 到 128 位可打印 ASCII 字符 |
 | VLESS TCP 端口 | 回车使用 `443` |
 | REALITY 目标域名 | 默认 `www.microsoft.com`。可换为支持 TLS 1.3 和 HTTP/2、VPS 能直接访问的独立 HTTPS 站点。安装器会检查目标并将其写入 SNI，不能填节点自身 |
+| Fail2ban SSH 防护 | 节点安装成功后询问，回车安装，输入 `n` 跳过。默认 10 分钟内登录失败 3 次封禁 10 天，可自行设置次数和封禁秒数 |
 
 安装器校验[固定版本及 SHA-256](../dual_release.py)，生成 UUID、REALITY 密钥对、Short ID、独立面板密码和随机订阅路径。Certbot 通过 Cloudflare DNS 验证申请证书，无需打开 TCP 80。HY2 使用证书和 UDP，不启用额外的 TCP 443 监听。面板仅通过 HTTPS 提供服务。
+
+## 为已安装的双协议服务器补装 Fail2ban
+
+在 VPS 的 root 终端运行下方命令。旧版也能直接使用。脚本会更新管理程序并重启面板，不重启 HY2、VLESS，不需要再次输入域名或 Cloudflare Token。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/feat/hy2-vless/dual.sh) fail2ban
+```
+
+脚本只为 SSH 配置防护。已有正常运行的第三方 `sshd` 防护会直接沿用。新规则写入 `/etc/fail2ban/jail.d/hy2-sshd.local`，保留已有的 `jail.local` 和白名单。若检测到未生效的自定义 SSH 规则，脚本会提示检查并停止。使用非标准 SSH 端口时，请核对安装结果显示的端口。当前 SSH 来源会被临时加入白名单，服务重启后失效。
+
+运行 `sudo fail2ban-client status sshd` 查看服务端状态。登录 HTTPS 面板刷新页面后，可查看当前封禁数、累计封禁数和 IP 列表。面板通过本机只读接口查询，不持有 Fail2ban 控制权限。卸载双协议时保留 SSH 防护。
 
 ## 导入两个节点
 
@@ -49,7 +62,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/Hysteria2/feat/hy2-vle
 
 浏览器访问 `https://node.example.com:18080/`，用户名任意，输入终端给出的**面板密码**。两张节点卡片可查看状态、流量、分享链接和二维码。单节点链接对跳跃间隔的支持取决于客户端，自定义间隔建议使用统一订阅。订阅链接本身包含访问凭据，请妥善保管。
 
-![双协议面板示例，使用演示域名和模拟流量](dual-panel.png)
+![双协议面板示例，域名、流量及封禁列表均为演示数据](dual-panel.png)
 
 ## 维护与卸载
 
